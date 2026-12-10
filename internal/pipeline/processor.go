@@ -232,6 +232,15 @@ func (p *Processor) Consume(msgs <-chan message.Transaction) error {
 	if p.messagesIn != nil {
 		return component.ErrAlreadyStarted
 	}
+	// fork：错误输出随流水线一起启动；某个启动失败时关闭已启动的，不留下运行中的输出。
+	for i, e := range p.errOuts {
+		if err := e.out.Consume(e.ch); err != nil {
+			for _, started := range p.errOuts[:i] {
+				started.out.TriggerCloseNow()
+			}
+			return err
+		}
+	}
 	p.messagesIn = msgs
 	go p.loop()
 	return nil

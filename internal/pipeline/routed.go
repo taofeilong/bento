@@ -69,6 +69,9 @@ type errorOutput struct {
 
 // NewRoutedProcessor 用带错误输出的处理器链构造流水线。generics 用于在出错时
 // 读取未路由错误回调，为 nil 时不做末尾检查（与 NewProcessor 相同）。
+//
+// 错误输出在这里只登记、不启动：流水线 Consume 时才启动（见 Processor.Consume），流启动中途
+// 失败（如主输出构造失败）时不会留下已在运行的错误输出。
 func NewRoutedProcessor(steps []Step, generics Generics) (*Processor, error) {
 	procs := make([]processor.V1, len(steps))
 	for i, s := range steps {
@@ -84,9 +87,6 @@ func NewRoutedProcessor(steps []Step, generics Generics) (*Processor, error) {
 		if s.ErrorOutput != nil {
 			processor.EnableErrorSplit()
 			e := &errorOutput{label: s.Label, out: s.ErrorOutput, ch: make(chan message.Transaction)}
-			if err := s.ErrorOutput.Consume(e.ch); err != nil {
-				return nil, err
-			}
 			p.errOuts = append(p.errOuts, e)
 			p.plan[i] = stepPlan{checkBefore: unchecked && lookup != nil, route: e}
 			unchecked = false

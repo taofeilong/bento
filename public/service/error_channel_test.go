@@ -616,3 +616,51 @@ func TestErrorOutput_FatalOutputAbortsOnStop(t *testing.T) {
 		})
 	}
 }
+
+type ecCountOut struct{ connects *atomic.Int32 }
+
+func (o *ecCountOut) Connect(context.Context) error                          { o.connects.Add(1); return nil }
+func (o *ecCountOut) WriteBatch(context.Context, service.MessageBatch) error { return nil }
+func (o *ecCountOut) Close(context.Context) error                            { return nil }
+
+type ecCloseIn struct{ closed *atomic.Int32 }
+
+func (i *ecCloseIn) Connect(context.Context) error { return nil }
+func (i *ecCloseIn) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
+	<-ctx.Done()
+	return nil, nil, ctx.Err()
+}
+func (i *ecCloseIn) Close(context.Context) error { i.closed.Add(1); return nil }
+
+// 流启动中途失败（主输出构造失败）：处理器的 error_output 没有启动（不连接），已经构造、
+// 开始读取的输入被关闭，不留下运行中的组件。
+func TestErrorOutput_StartFailureLeavesNothingRunning(t *testing.T) {
+	env := ecEnv(t)
+	var errOutConnects, inputClosed atomic.Int32
+	require.NoError(t, env.RegisterBatchOutput("zz_count_out", service.NewConfigSpec(),
+		func(*service.ParsedConfig, *service.Resources) (service.BatchOutput, service.BatchPolicy, int, error) {
+			return &ecCountOut{connects: &errOutConnects}, service.BatchPolicy{}, 1, nil
+		}))
+	require.NoError(t, env.RegisterBatchOutput("zz_ctor_fail", service.NewConfigSpec(),
+		func(*service.ParsedConfig, *service.Resources) (service.BatchOutput, service.BatchPolicy, int, error) {
+			return nil, service.BatchPolicy{}, 0, errors.New("ctor failed")
+		}))
+	require.NoError(t, env.RegisterBatchInput("zz_close_in", service.NewConfigSpec(),
+		func(*service.ParsedConfig, *service.Resources) (service.BatchInput, error) {
+			return &ecCloseIn{closed: &inputClosed}, nil
+		}))
+
+	b := env.NewStreamBuilder()
+	require.NoError(t, b.SetLoggerYAML("level: none"))
+	b.SetThreads(1)
+	require.NoError(t, b.AddInputYAML("zz_close_in: {}"))
+	require.NoError(t, b.AddProcessorYAML("zz_fail_on: {}\nerror_output:\n  zz_count_out: {}"))
+	require.NoError(t, b.AddOutputYAML("zz_ctor_fail: {}"))
+	err := ecBuildAndRun(b)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ctor failed")
+
+	time.Sleep(300 * time.Millisecond)
+	assert.Zero(t, errOutConnects.Load(), "流没启动成功，错误输出不应启动")
+	assert.Equal(t, int32(1), inputClosed.Load(), "已经构造的输入应被关闭")
+}

@@ -99,6 +99,15 @@ func (t *Type) IsReady() bool {
 }
 
 func (t *Type) start() (err error) {
+	// fork：启动中途失败时关闭已经构造的部分。输入构造时就开始读（AsyncReader），处理器的
+	// error_output、输出在 Consume 后运行；原版直接返回，会留下运行中的输入（如 Kafka 消费者
+	// 一直占着消费组）和连接。
+	defer func() {
+		if err != nil {
+			t.closeConstructed()
+		}
+	}()
+
 	// Constructors
 	iMgr := t.manager.IntoPath("input")
 	if t.inputLayer, err = iMgr.NewInput(t.conf.Input); err != nil {
@@ -152,6 +161,25 @@ func (t *Type) start() (err error) {
 	}(t.outputLayer)
 
 	return nil
+}
+
+// closeConstructed 关闭 start 失败前已经构造的各层（fork）。没启动的层不等待关闭完成。
+func (t *Type) closeConstructed() {
+	if t.outputLayer != nil {
+		t.outputLayer.TriggerCloseNow()
+	}
+	if t.pipelineLayer != nil {
+		t.pipelineLayer.TriggerCloseNow()
+	}
+	if t.bufferLayer != nil {
+		t.bufferLayer.TriggerCloseNow()
+	}
+	if t.inputLayer != nil {
+		t.inputLayer.TriggerCloseNow()
+		ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = t.inputLayer.WaitForClose(ctx)
+		done()
+	}
 }
 
 // StopGracefully attempts to close the stream in the most graceful way by only
