@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/Jeffail/shutdown"
 
@@ -18,6 +19,12 @@ import (
 type Processor struct {
 	msgProcessors []processor.V1
 
+	// fork 新增：错误通道（见 routed.go）。plan 与 msgProcessors 一一对应。
+	plan     []stepPlan
+	errOuts  []*errorOutput
+	endCheck bool
+	lookup   GenericLookup
+
 	messagesOut chan message.Transaction
 	responsesIn chan error
 
@@ -30,6 +37,7 @@ type Processor struct {
 func NewProcessor(msgProcessors ...processor.V1) *Processor {
 	return &Processor{
 		msgProcessors: msgProcessors,
+		plan:          make([]stepPlan, len(msgProcessors)),
 		messagesOut:   make(chan message.Transaction),
 		responsesIn:   make(chan error),
 		shutSig:       shutdown.NewSignaller(),
@@ -37,6 +45,12 @@ func NewProcessor(msgProcessors ...processor.V1) *Processor {
 }
 
 //------------------------------------------------------------------------------
+
+// target 是处理结果中的一批及其去向（主输出或某个错误输出）。
+type target struct {
+	batch message.Batch
+	ch    chan message.Transaction
+}
 
 // loop is the processing loop of this pipeline.
 func (p *Processor) loop() {
@@ -52,6 +66,7 @@ func (p *Processor) loop() {
 		}
 
 		close(p.messagesOut)
+		p.closeErrorOutputs(closeNowCtx)
 		p.shutSig.TriggerHasStopped()
 	}()
 
@@ -69,15 +84,32 @@ func (p *Processor) loop() {
 
 		sorter, sortBatch := message.NewSortGroup(tran.Payload)
 
-		resultBatches, err := processor.ExecuteAll(closeNowCtx, p.msgProcessors, sortBatch)
-		if len(resultBatches) == 0 || err != nil {
+		resultBatches, routed, unrouted, err := p.execute(closeNowCtx, sortBatch)
+		if err != nil {
 			if _ = tran.Ack(closeNowCtx, err); closeNowCtx.Err() != nil {
 				return
 			}
 			continue
 		}
+		if unrouted != nil {
+			if handler := p.unroutedHandler(); handler != nil {
+				// 没拉错误连线的处理器出错：这一批不发出、不确认（nack 会被重放），
+				// 交给回调停止任务，然后等待停止。
+				handler(unrouted)
+				<-p.shutSig.HardStopChan()
+				return
+			}
+			// 没有设置回调：保持 Bento 原行为，出错的批照常交给下游。
+		}
 
-		if len(resultBatches) == 1 {
+		if len(resultBatches) == 0 && len(routed) == 0 {
+			if _ = tran.Ack(closeNowCtx, nil); closeNowCtx.Err() != nil {
+				return
+			}
+			continue
+		}
+
+		if len(resultBatches) == 1 && len(routed) == 0 {
 			select {
 			case p.messagesOut <- message.NewTransactionFunc(resultBatches[0], tran.Ack):
 			case <-p.shutSig.HardStopChan():
@@ -86,6 +118,12 @@ func (p *Processor) loop() {
 			continue
 		}
 
+		targets := make([]target, 0, len(resultBatches)+len(routed))
+		for _, b := range resultBatches {
+			targets = append(targets, target{batch: b, ch: p.messagesOut})
+		}
+		targets = append(targets, routed...)
+
 		var (
 			errMut     sync.Mutex
 			batchErr   *batch.Error
@@ -93,13 +131,13 @@ func (p *Processor) loop() {
 			batchWG    sync.WaitGroup
 		)
 
-		for _, b := range resultBatches {
+		for _, t := range targets {
 			var wgOnce sync.Once
 			batchWG.Add(1)
-			tmpBatch := b.ShallowCopy()
+			tmpBatch := t.batch.ShallowCopy()
 
 			select {
-			case p.messagesOut <- message.NewTransactionFunc(tmpBatch, func(ctx context.Context, err error) error {
+			case t.ch <- message.NewTransactionFunc(tmpBatch, func(ctx context.Context, err error) error {
 				if err != nil {
 					errMut.Lock()
 					defer errMut.Unlock()
@@ -137,6 +175,22 @@ func (p *Processor) loop() {
 			_ = tran.Ack(closeNowCtx, batchErr)
 		} else {
 			_ = tran.Ack(closeNowCtx, nil)
+		}
+	}
+}
+
+// closeErrorOutputs 关闭错误输出：先关闭它们的输入通道让其优雅结束，硬停止时
+// 强制关闭。
+func (p *Processor) closeErrorOutputs(ctx context.Context) {
+	for _, e := range p.errOuts {
+		close(e.ch)
+	}
+	for _, e := range p.errOuts {
+		if err := e.out.WaitForClose(ctx); err != nil {
+			e.out.TriggerCloseNow()
+			wctx, done := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = e.out.WaitForClose(wctx)
+			done()
 		}
 	}
 }

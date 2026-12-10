@@ -15,7 +15,15 @@ type Config struct {
 	Label  string `json:"label" yaml:"label"`
 	Type   string `json:"type" yaml:"type"`
 	Plugin any    `json:"plugin,omitempty" yaml:"plugin,omitempty"`
+
+	// ErrorOutput 是这个处理器的错误输出（fork 新增）：处理器执行后出错的批
+	// 交给它，不再往下走。只允许出现在 pipeline、输入、输出 processors 的顶层项。
+	// 类型为 *yaml.Node 或 map[string]any，由流水线构造时解析成输出配置。
+	ErrorOutput any `json:"error_output,omitempty" yaml:"error_output,omitempty"`
 }
+
+// ErrorOutputField 是错误输出的保留字段名。
+const ErrorOutputField = "error_output"
 
 // NewConfig returns a configuration struct fully populated with default values.
 // Deprecated: Do not add new components here. Instead, use the public plugin
@@ -48,6 +56,9 @@ func fromMap(prov docs.Provider, value map[string]any) (conf Config, err error) 
 	}
 
 	conf.Label, _ = value["label"].(string)
+	if eo, exists := value[ErrorOutputField]; exists {
+		conf.ErrorOutput = eo
+	}
 
 	if p, exists := value[conf.Type]; exists {
 		conf.Plugin = p
@@ -64,9 +75,11 @@ func fromYAML(prov docs.Provider, value *yaml.Node) (conf Config, err error) {
 	}
 
 	for i := 0; i < len(value.Content)-1; i += 2 {
-		if value.Content[i].Value == "label" {
+		switch value.Content[i].Value {
+		case "label":
 			conf.Label = value.Content[i+1].Value
-			break
+		case ErrorOutputField:
+			conf.ErrorOutput = value.Content[i+1]
 		}
 	}
 

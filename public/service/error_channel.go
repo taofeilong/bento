@@ -1,0 +1,25 @@
+package service
+
+import (
+	"github.com/warpstreamlabs/bento/internal/component/processor"
+	"github.com/warpstreamlabs/bento/internal/pipeline"
+)
+
+// MetaProcessorError 与 MetaProcessorErrorLabel 是交给处理器 error_output 的
+// 消息上写入的元数据：错误文本、出错处理器的 label（fork 新增）。
+const (
+	MetaProcessorError      = pipeline.MetaProcessorError
+	MetaProcessorErrorLabel = pipeline.MetaProcessorErrorLabel
+)
+
+// SetUnroutedErrorHandler 设置"未路由错误"回调（fork 新增）。
+//
+// 处理器出错、而这个处理器和它之后都没有 error_output 接住时，流水线不再把这
+// 一批交给下游，也不确认，而是调用 fn 并等待流停止。没有设置回调时保持 Bento
+// 原行为（出错的批照常交给下游）。
+//
+// 回调可能被多个处理器链并发调用，实现应只处理第一次。
+func SetUnroutedErrorHandler(r *Resources, fn func(error)) {
+	processor.EnableErrorSplit()
+	r.mgr.SetGeneric(pipeline.UnroutedHandlerKey{}, fn)
+}

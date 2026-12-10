@@ -2,12 +2,11 @@ package processors
 
 import (
 	"fmt"
-	"strconv"
 
 	"github.com/warpstreamlabs/bento/internal/bundle"
 	"github.com/warpstreamlabs/bento/internal/component/input"
 	"github.com/warpstreamlabs/bento/internal/component/processor"
-	"github.com/warpstreamlabs/bento/internal/pipeline"
+	"github.com/warpstreamlabs/bento/internal/pipeline/constructor"
 )
 
 // AppendFromConfig takes a variant arg of pipeline constructor functions and
@@ -16,16 +15,12 @@ import (
 func AppendFromConfig(conf input.Config, mgr bundle.NewManagement, pipelines ...processor.PipelineConstructorFunc) []processor.PipelineConstructorFunc {
 	if len(conf.Processors) > 0 {
 		pipelines = append([]processor.PipelineConstructorFunc{func() (processor.Pipeline, error) {
-			processors := make([]processor.V1, len(conf.Processors))
-			for j, procConf := range conf.Processors {
-				newMgr := mgr.IntoPath("processors", strconv.Itoa(j))
-				var err error
-				processors[j], err = newMgr.NewProcessor(procConf)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create processor '%v': %v", procConf.Type, err)
-				}
+			// fork：统一构造，支持处理器的 error_output。
+			p, err := constructor.NewChain(mgr, conf.Processors)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create input processors: %v", err)
 			}
-			return pipeline.NewProcessor(processors...), nil
+			return p, nil
 		}}, pipelines...)
 	}
 	return pipelines

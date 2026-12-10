@@ -3,6 +3,7 @@ package pure
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/warpstreamlabs/bento/internal/component/interop"
 	"github.com/warpstreamlabs/bento/internal/component/processor"
@@ -76,6 +77,7 @@ func (p *parallelProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 	reqChan := make(chan int)
 	wg := sync.WaitGroup{}
 	wg.Add(maximum)
+	var anyErr atomic.Bool
 
 	for i := 0; i < maximum; i++ {
 		go func() {
@@ -88,6 +90,9 @@ func (p *parallelProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 				}
 				resultParts := []*message.Part{}
 				for _, m := range resMsgs {
+					if processor.BatchErrored(m) != nil {
+						anyErr.Store(true)
+					}
 					_ = m.Iter(func(i int, p *message.Part) error {
 						resultParts = append(resultParts, p)
 						return nil
@@ -115,6 +120,10 @@ func (p *parallelProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 		})
 	}
 
+	if anyErr.Load() && processor.ErrorSplitEnabled() {
+		// 子处理器的结果已按约定分批；合并后出错的消息仍单独成批。
+		return processor.SplitErrored([]message.Batch{resMsg}), nil
+	}
 	return []message.Batch{resMsg}, nil
 }
 

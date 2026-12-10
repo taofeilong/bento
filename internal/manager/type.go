@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"path"
@@ -699,6 +700,10 @@ func (t *Type) AccessProcessor(ctx context.Context, name string, fn func(process
 
 // NewProcessor attempts to create a new processor component from a config.
 func (t *Type) NewProcessor(conf processor.Config) (processor.V1, error) {
+	if conf.ErrorOutput != nil {
+		// fork：error_output 由流水线构造时取出，这里还残留说明配在了嵌套处理器上。
+		return nil, errors.New("error_output is only supported on top level processors of a pipeline, input or output")
+	}
 	return t.env.ProcessorInit(conf, t.forLabel(conf.Label))
 }
 

@@ -77,6 +77,12 @@ func ReservedFieldsByType(t Type) map[string]FieldSpec {
 	if t == TypeMetrics {
 		m["mapping"] = MetricsMappingFieldSpec("mapping")
 	}
+	if t == TypeProcessor {
+		// fork 新增：处理器的错误输出，出错的批交给它。
+		m["error_output"] = FieldOutput(
+			"error_output", "An output that receives batches this processor marked as failed.",
+		).Optional()
+	}
 	if _, isLabelType := map[Type]struct{}{
 		TypeInput:     {},
 		TypeProcessor: {},
