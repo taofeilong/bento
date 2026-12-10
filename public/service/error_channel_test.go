@@ -242,6 +242,31 @@ func TestErrorOutput_ErrorOutputRetriesBeforeAck(t *testing.T) {
 	assert.Equal(t, int32(4), ecGet(errOut).calls.Load())
 }
 
+// 错误输出一直写不进去（retry 无限重试）时，流仍能在 StopWithin 时限内强制停止。
+func TestErrorOutput_StuckErrorOutputDoesNotBlockStop(t *testing.T) {
+	env := ecEnv(t)
+	main, errOut := ecName(t, "main"), ecName(t, "err")
+	s := ecStart(t, env, []string{
+		"label: p1\nzz_fail_on: {}\nerror_output:\n  retry:\n    backoff: { initial_interval: 10ms, max_interval: 10ms }\n    output:\n      zz_collect: { name: " + errOut + ", fail_times: 1000000000 }",
+	}, main)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() { _ = s.produce(ctx, ecBatch("bad")) }()
+	time.Sleep(300 * time.Millisecond)
+
+	start := time.Now()
+	_ = s.stream.StopWithin(2 * time.Second)
+	select {
+	case <-s.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("错误输出卡住时流没有停下来")
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("停止耗时 %v", took)
+	}
+}
+
 func TestErrorOutput_UnroutedHoldsBatchAndCallsHandler(t *testing.T) {
 	env := ecEnv(t)
 	main, errOut := ecName(t, "main"), ecName(t, "err")

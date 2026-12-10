@@ -167,7 +167,18 @@ func (p *Processor) loop() {
 			}
 		}
 
-		batchWG.Wait()
+		// fork：等待期间可被硬停止打断。错误输出（如 retry 包住的写入）可能一直重试、永远不确认，
+		// 不能让它挡住流的强制停止。
+		waitDone := make(chan struct{})
+		go func() {
+			batchWG.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-p.shutSig.HardStopChan():
+			return
+		}
 
 		if generalErr != nil {
 			_ = tran.Ack(closeNowCtx, generalErr)
@@ -216,6 +227,10 @@ func (p *Processor) TransactionChan() <-chan message.Transaction {
 // TriggerCloseNow signals that the processor pipeline should close immediately.
 func (p *Processor) TriggerCloseNow() {
 	p.shutSig.TriggerHardStop()
+	// fork：错误输出归这个流水线所有，流强制停止时一起强制关闭。
+	for _, e := range p.errOuts {
+		e.out.TriggerCloseNow()
+	}
 }
 
 // WaitForClose blocks until the component has closed down or the context is

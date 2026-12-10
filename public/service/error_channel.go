@@ -23,3 +23,9 @@ func SetUnroutedErrorHandler(r *Resources, fn func(error)) {
 	processor.EnableErrorSplit()
 	r.mgr.SetGeneric(pipeline.UnroutedHandlerKey{}, fn)
 }
+
+// EnableProcessorErrorSplit 进程级打开"出错的消息单独成批"（fork 新增）。配置 error_output
+// 或设置未路由错误回调时会自动打开；在构造任何流之前调用，可保证从第一批起就满足约定。
+func EnableProcessorErrorSplit() {
+	processor.EnableErrorSplit()
+}
