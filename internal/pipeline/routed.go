@@ -2,8 +2,8 @@ package pipeline
 
 import (
 	"context"
-	"sync"
 
+	"github.com/warpstreamlabs/bento/internal/component"
 	"github.com/warpstreamlabs/bento/internal/component/output"
 	"github.com/warpstreamlabs/bento/internal/component/processor"
 	"github.com/warpstreamlabs/bento/internal/message"
@@ -38,26 +38,13 @@ type Generics interface {
 	GetOrSetGeneric(key, value any) (actual any, loaded bool)
 }
 
-type stoppingKey struct{}
-
-type stoppingSignal struct {
-	once sync.Once
-	ch   chan struct{}
-}
-
-func stoppingOf(g Generics) *stoppingSignal {
-	v, _ := g.GetOrSetGeneric(stoppingKey{}, &stoppingSignal{ch: make(chan struct{})})
-	return v.(*stoppingSignal)
-}
-
 // TriggerStopping 由流在开始优雅停止、输入已停止读取之后调用：因未路由错误持有的批此时
 // 被 nack 释放（见 Processor.loop）。可重复调用。
 func TriggerStopping(g Generics) {
 	if g == nil {
 		return
 	}
-	s := stoppingOf(g)
-	s.once.Do(func() { close(s.ch) })
+	component.TriggerStopping(g)
 }
 
 // Step 是处理器链中的一个处理器及其错误输出（没有时为 nil）。

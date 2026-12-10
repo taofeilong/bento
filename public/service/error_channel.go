@@ -1,6 +1,7 @@
 package service
 
 import (
+	"github.com/warpstreamlabs/bento/internal/component"
 	"github.com/warpstreamlabs/bento/internal/component/processor"
 	"github.com/warpstreamlabs/bento/internal/pipeline"
 )
@@ -28,4 +29,14 @@ func SetUnroutedErrorHandler(r *Resources, fn func(error)) {
 // 或设置未路由错误回调时会自动打开；在构造任何流之前调用，可保证从第一批起就满足约定。
 func EnableProcessorErrorSplit() {
 	processor.EnableErrorSplit()
+}
+
+// MarkStreamFatal 标记任务已判定失败（fork 新增）。之后流开始优雅停止、输入已停止读取时，
+// 输出的无限重试 / 断线重连循环放弃重试、nack 在途的批：auto_replay_nacks 的输入不提交位点、
+// 不再重放，优雅停止不必等到超时。用户正常停止（没有标记）时不受影响。可重复调用。
+func MarkStreamFatal(r *Resources) {
+	if r == nil {
+		return
+	}
+	component.MarkFatal(r.mgr)
 }

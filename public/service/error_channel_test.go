@@ -387,7 +387,7 @@ func TestErrorOutput_UnroutedWithAutoReplayInput(t *testing.T) {
 	assert.Equal(t, []string{"ok1", "ok2"}, ecGet(main).snapshot(), "坏批之后的不写")
 	in.mu.Lock()
 	defer in.mu.Unlock()
-	assert.Equal(t, []string{"ok1", "ok2"}, in.acked, "坏批及之后的源头都不确认")
+	assert.ElementsMatch(t, []string{"ok1", "ok2"}, in.acked, "坏批及之后的源头都不确认（确认在各自的协程里，顺序不定）")
 }
 
 func TestErrorOutput_UnroutedWithoutHandlerKeepsBentoBehaviour(t *testing.T) {
@@ -507,6 +507,111 @@ func BenchmarkErrorOutput_NoErrors(b *testing.B) {
 				if err := produce(ctx, ecBatch("hello")); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+// 输出自己判定任务失败后一直断线（返回 ErrNotConnected，Bento 会无限重连重写）：流开始停止后
+// 放弃重试、nack，优雅停止不等超时；源头不确认这一批及之后的。retry 包住时同样生效。
+// 没有标记任务失败（用户正常停止）时仍按原样重试。
+type ecDownOut struct {
+	res   *service.Resources
+	fatal bool
+	mu    sync.Mutex
+	wrote []string
+}
+
+func (o *ecDownOut) Connect(context.Context) error { return nil }
+func (o *ecDownOut) WriteBatch(_ context.Context, b service.MessageBatch) error {
+	raw, _ := b[0].AsBytes()
+	if string(raw) == "bad" {
+		if o.fatal {
+			service.MarkStreamFatal(o.res)
+		}
+		return service.ErrNotConnected
+	}
+	o.mu.Lock()
+	o.wrote = append(o.wrote, string(raw))
+	o.mu.Unlock()
+	return nil
+}
+func (o *ecDownOut) Close(context.Context) error { return nil }
+
+func TestErrorOutput_FatalOutputAbortsOnStop(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		wrap     bool
+		fatal    bool
+		wantFast bool
+	}{
+		{"直接输出", false, true, true},
+		{"retry 包住", true, true, true},
+		{"用户正常停止（未标记失败）", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := service.NewEnvironment()
+			in := &ecSeqInput{items: []string{"ok1", "ok2", "bad", "ok3"}}
+			require.NoError(t, env.RegisterBatchInput("zz_seq",
+				service.NewConfigSpec().Field(service.NewAutoRetryNacksToggleField()),
+				func(conf *service.ParsedConfig, _ *service.Resources) (service.BatchInput, error) {
+					return service.AutoRetryNacksBatchedToggled(conf, in)
+				}))
+			out := &ecDownOut{fatal: tc.fatal}
+			require.NoError(t, env.RegisterBatchOutput("zz_down", service.NewConfigSpec(),
+				func(_ *service.ParsedConfig, res *service.Resources) (service.BatchOutput, service.BatchPolicy, int, error) {
+					out.res = res
+					return out, service.BatchPolicy{}, 1, nil
+				}))
+			b := env.NewStreamBuilder()
+			require.NoError(t, b.SetLoggerYAML("level: none"))
+			require.NoError(t, b.AddInputYAML("zz_seq: {}"))
+			outYAML := "zz_down: {}"
+			if tc.wrap {
+				outYAML = "retry:\n  output:\n    zz_down: {}"
+			}
+			require.NoError(t, b.AddOutputYAML(outYAML))
+			strm, err := b.Build()
+			require.NoError(t, err)
+			done := make(chan error, 1)
+			go func() { done <- strm.Run(context.Background()) }()
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				out.mu.Lock()
+				n := len(out.wrote)
+				out.mu.Unlock()
+				if n >= 2 || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(200 * time.Millisecond)
+
+			start := time.Now()
+			_ = strm.StopWithin(4 * time.Second)
+			took := time.Since(start)
+			<-done
+			t.Logf("停止耗时 %v", took)
+			if tc.wantFast {
+				assert.Less(t, took, time.Second, "任务已失败：流停止时应放弃重试，不等超时")
+			} else {
+				assert.Greater(t, took, 2*time.Second, "正常停止：仍按原样重试到超时")
+			}
+			out.mu.Lock()
+			wrote := append([]string(nil), out.wrote...)
+			out.mu.Unlock()
+			in.mu.Lock()
+			acked := append([]string(nil), in.acked...)
+			in.mu.Unlock()
+			assert.NotContains(t, acked, "bad", "坏批的源头不确认")
+			if tc.wrap {
+				// Bento 原生 retry 输出在上一条的失败返回前就会转发下一条（不严格保序），ok3 可能已写入
+				// 并确认；坏批没确认，Kafka 只提交连续确认的位点，坏批位点不会提交。
+				assert.Subset(t, []string{"ok1", "ok2", "ok3"}, wrote)
+			} else {
+				assert.Equal(t, []string{"ok1", "ok2"}, wrote)
+				assert.ElementsMatch(t, []string{"ok1", "ok2"}, acked, "坏批及之后的源头都不确认")
 			}
 		})
 	}

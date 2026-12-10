@@ -57,6 +57,9 @@ type AsyncWriter struct {
 	shutSig *shutdown.Signaller
 }
 
+// errAborted 是任务已失败、流停止时放弃重连重写返回的错误（fork）。
+var errAborted = errors.New("output write aborted: task failed and stream is stopping")
+
 // NewAsyncWriter creates a Streamed implementation around an AsyncSink.
 func NewAsyncWriter(typeStr string, maxInflight int, w AsyncSink, mgr component.Observability) (Streamed, error) {
 	aWriter := &AsyncWriter{
@@ -115,10 +118,24 @@ func (w *AsyncWriter) loop() {
 	closeLeisureCtx, done := w.shutSig.SoftStopCtx(context.Background())
 	defer done()
 
-	initConnection := func() bool {
+	// fork：任务已失败且流开始停止时，放弃重连重写，nack 这一批（见 component.AbortChan）。
+	abortCh := component.AbortChan(w.mgr)
+	abortCtx, abortDone := context.WithCancel(closeLeisureCtx)
+	defer abortDone()
+	if abortCh != nil {
+		go func() {
+			select {
+			case <-abortCh:
+				abortDone()
+			case <-abortCtx.Done():
+			}
+		}()
+	}
+
+	initConnection := func(ctx context.Context) bool {
 		for {
-			if err := w.writer.Connect(closeLeisureCtx); err != nil {
-				if w.shutSig.IsSoftStopSignalled() || errors.Is(err, component.ErrTypeClosed) {
+			if err := w.writer.Connect(ctx); err != nil {
+				if w.shutSig.IsSoftStopSignalled() || errors.Is(err, component.ErrTypeClosed) || ctx.Err() != nil {
 					return false
 				}
 				w.connection.Store(component.ConnectionFailing(w.mgr, err))
@@ -133,7 +150,7 @@ func (w *AsyncWriter) loop() {
 					nextBoff = connBackoff.NextBackOff()
 				}
 
-				if sleepWithCancellation(closeLeisureCtx, nextBoff) != nil {
+				if sleepWithCancellation(ctx, nextBoff) != nil {
 					return false
 				}
 			} else {
@@ -142,7 +159,7 @@ func (w *AsyncWriter) loop() {
 			}
 		}
 	}
-	if !initConnection() {
+	if !initConnection(closeLeisureCtx) {
 		return
 	}
 
@@ -173,7 +190,22 @@ func (w *AsyncWriter) loop() {
 
 		// Continue to try to reconnect while still active.
 		for {
-			if !initConnection() {
+			// fork：每次重试前检查。Connect 立即成功、写入仍返回 ErrNotConnected 时，原来会在这里空转，
+			// 不响应停止。
+			if closeLeisureCtx.Err() != nil {
+				err = component.ErrTypeClosed
+				return
+			}
+			if abortCtx.Err() != nil {
+				err = errAborted
+				return
+			}
+			if !initConnection(abortCtx) {
+				if abortCtx.Err() != nil && closeLeisureCtx.Err() == nil {
+					// fork：放弃重连，nack 这一批（不是 ErrTypeClosed，写循环继续处理后续批）。
+					err = errAborted
+					return
+				}
 				err = component.ErrTypeClosed
 				return
 			}

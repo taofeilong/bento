@@ -108,7 +108,7 @@ func (p *Processor) loop() {
 				// 优雅停止也不必等这一批超时。之前已发出的批照常写完、确认。
 				handler(unrouted)
 				select {
-				case <-stoppingOf(p.generics).ch:
+				case <-component.StoppingChan(p.generics):
 				case <-p.shutSig.HardStopChan():
 					return
 				}

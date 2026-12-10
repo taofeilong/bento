@@ -94,6 +94,7 @@ func newIndefiniteRetry(mgr bundle.NewManagement, backoffCtor func() backoff.Bac
 	}
 
 	return &indefiniteRetry{
+		abortCh:         component.AbortChan(mgr),
 		log:             mgr.Logger(),
 		wrapped:         wrapped,
 		backoffCtor:     backoffCtor,
@@ -105,6 +106,8 @@ func newIndefiniteRetry(mgr bundle.NewManagement, backoffCtor func() backoff.Bac
 // indefiniteRetry is an output type that continuously writes a message to a
 // child output until the send is successful.
 type indefiniteRetry struct {
+	// abortCh：任务已失败且流开始停止时关闭，之后不再重试，把失败交给上游（fork）。
+	abortCh     <-chan struct{}
 	wrapped     output.Streamed
 	backoffCtor func() backoff.BackOff
 
@@ -184,6 +187,7 @@ func (r *indefiniteRetry) loop() {
 				}
 			}()
 
+		retryLoop:
 			for !r.shutSig.IsHardStopSignalled() {
 				var res error
 				select {
@@ -193,6 +197,13 @@ func (r *indefiniteRetry) loop() {
 				}
 
 				if res != nil {
+					select {
+					case <-r.abortCh:
+						resOut = res
+						break retryLoop
+					default:
+					}
+
 					if !inErrLoop {
 						inErrLoop = true
 						errLooped.Add(1)
@@ -213,6 +224,9 @@ func (r *indefiniteRetry) loop() {
 
 					select {
 					case <-time.After(nextBackoff):
+					case <-r.abortCh:
+						resOut = res
+						break retryLoop
 					case <-r.shutSig.HardStopChan():
 						return
 					}
