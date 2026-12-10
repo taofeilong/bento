@@ -23,7 +23,9 @@ type Processor struct {
 	plan     []stepPlan
 	errOuts  []*errorOutput
 	endCheck bool
-	lookup   GenericLookup
+	generics Generics
+	// failed 非空表示已发生未路由错误：之后收到的批一律 nack，不再处理。
+	failed error
 
 	messagesOut chan message.Transaction
 	responsesIn chan error
@@ -82,6 +84,13 @@ func (p *Processor) loop() {
 			return
 		}
 
+		if p.failed != nil {
+			if _ = tran.Ack(closeNowCtx, p.failed); closeNowCtx.Err() != nil {
+				return
+			}
+			continue
+		}
+
 		sorter, sortBatch := message.NewSortGroup(tran.Payload)
 
 		resultBatches, routed, unrouted, err := p.execute(closeNowCtx, sortBatch)
@@ -93,11 +102,21 @@ func (p *Processor) loop() {
 		}
 		if unrouted != nil {
 			if handler := p.unroutedHandler(); handler != nil {
-				// 没拉错误连线的处理器出错：这一批不发出、不确认（nack 会被重放），
-				// 交给回调停止任务，然后等待停止。
+				// 没拉错误连线的处理器出错：这一批不发出、不确认，交给回调停止任务。
+				// 持有这一批直到流开始停止、输入已停止读取，再 nack 释放：auto_replay_nacks
+				// 的输入把它放回重试列表、不提交位点，又因为已停止读取，不会再重放；输入的
+				// 优雅停止也不必等这一批超时。之前已发出的批照常写完、确认。
 				handler(unrouted)
-				<-p.shutSig.HardStopChan()
-				return
+				select {
+				case <-stoppingOf(p.generics).ch:
+				case <-p.shutSig.HardStopChan():
+					return
+				}
+				p.failed = unrouted
+				if _ = tran.Ack(closeNowCtx, unrouted); closeNowCtx.Err() != nil {
+					return
+				}
+				continue
 			}
 			// 没有设置回调：保持 Bento 原行为，出错的批照常交给下游。
 		}

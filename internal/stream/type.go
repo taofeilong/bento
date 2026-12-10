@@ -15,6 +15,7 @@ import (
 	"github.com/warpstreamlabs/bento/internal/component/output"
 	"github.com/warpstreamlabs/bento/internal/component/processor"
 	"github.com/warpstreamlabs/bento/internal/message"
+	"github.com/warpstreamlabs/bento/internal/pipeline"
 )
 
 // Type creates and manages the lifetime of a Bento stream.
@@ -159,6 +160,8 @@ func (t *Type) start() (err error) {
 // before shutting down.
 func (t *Type) StopGracefully(ctx context.Context) (err error) {
 	t.inputLayer.TriggerStopConsuming()
+	// fork：输入已停止读取，释放因未路由错误持有的批（见 pipeline.TriggerStopping）。
+	pipeline.TriggerStopping(t.manager)
 	if err = t.inputLayer.WaitForClose(ctx); err != nil {
 		return
 	}

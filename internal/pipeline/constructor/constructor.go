@@ -18,7 +18,7 @@ func New(conf pipeline.Config, mgr bundle.NewManagement) (processor.Pipeline, er
 		return nil, err
 	}
 	if conf.Threads == 1 {
-		return pipeline.NewRoutedProcessor(steps, mgr.GetGeneric)
+		return pipeline.NewRoutedProcessor(steps, mgr)
 	}
 	processors := make([]processor.V1, len(steps))
 	for i, s := range steps {
@@ -36,7 +36,7 @@ func NewChain(mgr bundle.NewManagement, confs []processor.Config) (processor.Pip
 	if err != nil {
 		return nil, err
 	}
-	return pipeline.NewRoutedProcessor(steps, mgr.GetGeneric)
+	return pipeline.NewRoutedProcessor(steps, mgr)
 }
 
 // NewSteps 依次构造处理器，以及顶层处理器上配置的 error_output。

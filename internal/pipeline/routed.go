@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"sync"
 
 	"github.com/warpstreamlabs/bento/internal/component/output"
 	"github.com/warpstreamlabs/bento/internal/component/processor"
@@ -31,8 +32,33 @@ const (
 // func(error)。
 type UnroutedHandlerKey struct{}
 
-// GenericLookup 读取 manager 的通用键值。
-type GenericLookup func(key any) (any, bool)
+// Generics 是 manager 的通用键值（bundle.NewManagement 满足）。同一个流的所有组件共享。
+type Generics interface {
+	GetGeneric(key any) (any, bool)
+	GetOrSetGeneric(key, value any) (actual any, loaded bool)
+}
+
+type stoppingKey struct{}
+
+type stoppingSignal struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func stoppingOf(g Generics) *stoppingSignal {
+	v, _ := g.GetOrSetGeneric(stoppingKey{}, &stoppingSignal{ch: make(chan struct{})})
+	return v.(*stoppingSignal)
+}
+
+// TriggerStopping 由流在开始优雅停止、输入已停止读取之后调用：因未路由错误持有的批此时
+// 被 nack 释放（见 Processor.loop）。可重复调用。
+func TriggerStopping(g Generics) {
+	if g == nil {
+		return
+	}
+	s := stoppingOf(g)
+	s.once.Do(func() { close(s.ch) })
+}
 
 // Step 是处理器链中的一个处理器及其错误输出（没有时为 nil）。
 type Step struct {
@@ -54,16 +80,17 @@ type errorOutput struct {
 	ch    chan message.Transaction
 }
 
-// NewRoutedProcessor 用带错误输出的处理器链构造流水线。lookup 用于在出错时
+// NewRoutedProcessor 用带错误输出的处理器链构造流水线。generics 用于在出错时
 // 读取未路由错误回调，为 nil 时不做末尾检查（与 NewProcessor 相同）。
-func NewRoutedProcessor(steps []Step, lookup GenericLookup) (*Processor, error) {
+func NewRoutedProcessor(steps []Step, generics Generics) (*Processor, error) {
 	procs := make([]processor.V1, len(steps))
 	for i, s := range steps {
 		procs[i] = s.Proc
 	}
 	p := NewProcessor(procs...)
-	p.lookup = lookup
-	p.endCheck = lookup != nil
+	p.generics = generics
+	p.endCheck = generics != nil
+	lookup := generics
 
 	unchecked := false
 	for i, s := range steps {
@@ -134,10 +161,10 @@ func (p *Processor) execute(ctx context.Context, msg message.Batch) (good []mess
 }
 
 func (p *Processor) unroutedHandler() func(error) {
-	if p.lookup == nil {
+	if p.generics == nil {
 		return nil
 	}
-	v, ok := p.lookup(UnroutedHandlerKey{})
+	v, ok := p.generics.GetGeneric(UnroutedHandlerKey{})
 	if !ok {
 		return nil
 	}

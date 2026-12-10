@@ -302,9 +302,92 @@ func TestErrorOutput_UnroutedHoldsBatchAndCallsHandler(t *testing.T) {
 	assert.Empty(t, ecGet(errOut).snapshot(), "同批的错误行也不发出")
 
 	start := time.Now()
-	_ = s.stream.StopWithin(2 * time.Second)
-	t.Logf("停止耗时 %v", time.Since(start))
+	require.NoError(t, s.stream.StopWithin(5*time.Second))
+	took := time.Since(start)
+	t.Logf("停止耗时 %v", took)
+	assert.Less(t, took, time.Second, "流开始停止后应立即释放持有的批，不等优雅停止超时")
+	select {
+	case err := <-produced:
+		assert.Error(t, err, "释放时 nack，不能确认")
+	case <-time.After(time.Second):
+		t.Fatal("停止后持有的批应被 nack 释放")
+	}
+	assert.Equal(t, []string{"ok0"}, ecGet(main).snapshot())
 	assert.Len(t, called, 0, "回调只调用一次")
+}
+
+// 带 auto_replay_nacks 的输入（kafka_franz、CDC、表输入都是）：未路由错误的批及之后的批，
+// 源头的 ack 都不会被调用（位点不提交）；之前的批正常确认；停止不等超时。
+type ecSeqInput struct {
+	mu    sync.Mutex
+	next  int
+	items []string
+	acked []string
+}
+
+func (i *ecSeqInput) Connect(context.Context) error { return nil }
+func (i *ecSeqInput) ReadBatch(ctx context.Context) (service.MessageBatch, service.AckFunc, error) {
+	i.mu.Lock()
+	if i.next >= len(i.items) {
+		i.mu.Unlock()
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	v := i.items[i.next]
+	i.next++
+	i.mu.Unlock()
+	return ecBatch(v), func(_ context.Context, err error) error {
+		if err == nil {
+			i.mu.Lock()
+			i.acked = append(i.acked, v)
+			i.mu.Unlock()
+		}
+		return nil
+	}, nil
+}
+func (i *ecSeqInput) Close(context.Context) error { return nil }
+
+func TestErrorOutput_UnroutedWithAutoReplayInput(t *testing.T) {
+	env := ecEnv(t)
+	main := ecName(t, "main")
+	in := &ecSeqInput{items: []string{"ok1", "ok2", "bad", "ok3", "ok4"}}
+	require.NoError(t, env.RegisterBatchInput("zz_seq",
+		service.NewConfigSpec().Field(service.NewAutoRetryNacksToggleField()),
+		func(conf *service.ParsedConfig, _ *service.Resources) (service.BatchInput, error) {
+			return service.AutoRetryNacksBatchedToggled(conf, in)
+		}))
+	called := make(chan error, 4)
+	h := func(err error) { called <- err }
+	ecHandler.Store(&h)
+	defer ecHandler.Store(nil)
+
+	b := env.NewStreamBuilder()
+	require.NoError(t, b.SetLoggerYAML("level: none"))
+	b.SetThreads(1)
+	require.NoError(t, b.AddInputYAML("zz_seq: {}"))
+	require.NoError(t, b.AddProcessorYAML("zz_fail_on: { word: bad, set_handler: true }"))
+	require.NoError(t, b.AddOutputYAML("zz_collect: { name: "+main+" }"))
+	strm, err := b.Build()
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- strm.Run(context.Background()) }()
+
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("没有调用未路由错误回调")
+	}
+	start := time.Now()
+	require.NoError(t, strm.StopWithin(5*time.Second))
+	took := time.Since(start)
+	t.Logf("停止耗时 %v", took)
+	assert.Less(t, took, time.Second)
+	<-done
+
+	assert.Equal(t, []string{"ok1", "ok2"}, ecGet(main).snapshot(), "坏批之后的不写")
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	assert.Equal(t, []string{"ok1", "ok2"}, in.acked, "坏批及之后的源头都不确认")
 }
 
 func TestErrorOutput_UnroutedWithoutHandlerKeepsBentoBehaviour(t *testing.T) {
