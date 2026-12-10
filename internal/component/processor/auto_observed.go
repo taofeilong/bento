@@ -3,7 +3,6 @@ package processor
 import (
 	"context"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/warpstreamlabs/bento/internal/component"
@@ -92,9 +91,9 @@ func (a *v2ToV1Processor) ProcessBatch(ctx context.Context, msg message.Batch) (
 	a.mBatchReceived.Incr(1)
 
 	tStarted := time.Now()
+	seq := message.ErrorSeq()
 
 	newParts := make([]*message.Part, 0, msg.Len())
-	anyErr := false
 	_ = msg.Iter(func(i int, part *message.Part) error {
 		_, span := tracing.WithChildSpan(a.mgr.Tracer(), a.typeStr, part)
 
@@ -104,7 +103,6 @@ func (a *v2ToV1Processor) ProcessBatch(ctx context.Context, msg message.Batch) (
 			a.mgr.Logger().Debug("Processor failed: %v", err)
 			MarkErr(part, span, err)
 			nextParts = append(nextParts, part)
-			anyErr = true
 		}
 
 		span.Finish()
@@ -119,12 +117,7 @@ func (a *v2ToV1Processor) ProcessBatch(ctx context.Context, msg message.Batch) (
 		return nil, nil
 	}
 
-	outputBatches := []message.Batch{newParts}
-	if anyErr && ErrorSplitEnabled() {
-		// 出错的消息单独成批，见 SplitErrored。
-		outputBatches = SplitErrored(outputBatches)
-	}
-
+	outputBatches := splitIfErrored(seq, []message.Batch{newParts})
 	a.mSent.Incr(int64(len(newParts)))
 	a.mBatchSent.Incr(int64(len(outputBatches)))
 	return outputBatches, nil
@@ -152,10 +145,6 @@ type BatchProcContext struct {
 	ctx   context.Context
 	spans []*tracing.Span
 	parts []*message.Part
-
-	// errored 在 OnError 被调用时置位，ProcessBatch 返回后据此决定是否拆批。
-	// service.Message.SetError 会回调 OnError，所以通过公开 API 打的错误都会被记录。
-	errored atomic.Bool
 
 	mError metrics.StatCounter
 	logger log.Modular
@@ -186,7 +175,6 @@ func (b *BatchProcContext) Span(index int) *tracing.Span {
 // This method can be called with index -1 in order to set generalised
 // observability information without marking specific message errors.
 func (b *BatchProcContext) OnError(err error, index int, p *message.Part) {
-	b.errored.Store(true)
 	if b.mError != nil {
 		b.mError.Incr(1)
 	}
@@ -241,9 +229,10 @@ func (a *v2BatchedToV1Processor) ProcessBatch(ctx context.Context, msg message.B
 	a.mBatchReceived.Incr(1)
 
 	tStarted := time.Now()
+	seq := message.ErrorSeq()
 	_, spans := tracing.WithChildSpans(a.mgr.Tracer(), a.typeStr, msg)
 
-	procCtx := &BatchProcContext{
+	outputBatches, err := a.p.ProcessBatch(&BatchProcContext{
 		ctx:    ctx,
 		spans:  spans,
 		parts:  msg,
@@ -253,8 +242,7 @@ func (a *v2BatchedToV1Processor) ProcessBatch(ctx context.Context, msg message.B
 		pType:  a.typeStr,
 		pLabel: a.mgr.Label(),
 		pPath:  strings.Join(a.mgr.Path(), "."),
-	}
-	outputBatches, err := a.p.ProcessBatch(procCtx, msg)
+	}, msg)
 	if err != nil {
 		a.mError.Incr(int64(msg.Len()))
 		a.mgr.Logger().Debug("Processor failed: %v", err)
@@ -266,11 +254,8 @@ func (a *v2BatchedToV1Processor) ProcessBatch(ctx context.Context, msg message.B
 			return nil
 		})
 		outputBatches = append(outputBatches, msg)
-	} else if procCtx.errored.Load() && ErrorSplitEnabled() {
-		// 只有这一批里确实有消息出错时才拆批：出错的消息单独成批，
-		// 没有错误时不做任何判断。
-		outputBatches = SplitErrored(outputBatches)
 	}
+	outputBatches = splitIfErrored(seq, outputBatches)
 
 	for _, s := range spans {
 		s.Finish()

@@ -49,16 +49,25 @@ func ecGet(name string) *ecCollector {
 	return c
 }
 
-type ecFailOn struct{ word string }
+type ecFailOn struct {
+	word string
+	copy bool // 出错时换成 Copy() 后的消息再 SetError（Copy 不带 onErr 回调）
+}
 
 func (p *ecFailOn) ProcessBatch(_ context.Context, b service.MessageBatch) ([]service.MessageBatch, error) {
-	for _, m := range b {
+	out := make(service.MessageBatch, len(b))
+	for i, m := range b {
+		out[i] = m
 		raw, _ := m.AsBytes()
 		if strings.Contains(string(raw), p.word) {
+			if p.copy {
+				m = m.Copy()
+				out[i] = m
+			}
 			m.SetError(errors.New("contains " + p.word))
 		}
 	}
-	return []service.MessageBatch{b}, nil
+	return []service.MessageBatch{out}, nil
 }
 func (p *ecFailOn) Close(context.Context) error { return nil }
 
@@ -90,9 +99,11 @@ func ecEnv(t *testing.T) *service.Environment {
 	env := service.NewEnvironment()
 	require.NoError(t, env.RegisterBatchProcessor("zz_fail_on",
 		service.NewConfigSpec().Field(service.NewStringField("word").Default("bad")).
-			Field(service.NewBoolField("set_handler").Default(false)),
+			Field(service.NewBoolField("set_handler").Default(false)).
+			Field(service.NewBoolField("copy").Default(false)),
 		func(conf *service.ParsedConfig, res *service.Resources) (service.BatchProcessor, error) {
 			word, _ := conf.FieldString("word")
+			cp, _ := conf.FieldBool("copy")
 			if set, _ := conf.FieldBool("set_handler"); set {
 				service.SetUnroutedErrorHandler(res, func(err error) {
 					if h := ecHandler.Load(); h != nil {
@@ -100,7 +111,7 @@ func ecEnv(t *testing.T) *service.Environment {
 					}
 				})
 			}
-			return &ecFailOn{word: word}, nil
+			return &ecFailOn{word: word, copy: cp}, nil
 		}))
 	require.NoError(t, env.RegisterBatchOutput("zz_collect",
 		service.NewConfigSpec().Field(service.NewStringField("name")).
@@ -172,6 +183,20 @@ func TestErrorOutput_RoutesErroredMessages(t *testing.T) {
 		assert.Contains(t, m[service.MetaProcessorError], "contains bad")
 		assert.Empty(t, m["__errored"], "交给错误输出前清除错误标记")
 	}
+}
+
+func TestErrorOutput_CopiedMessageIsSplit(t *testing.T) {
+	env := ecEnv(t)
+	main, errOut := ecName(t, "main"), ecName(t, "err")
+	s := ecStart(t, env, []string{
+		"label: p1\nzz_fail_on: { word: bad, copy: true }\nerror_output:\n  zz_collect: { name: " + errOut + " }",
+	}, main)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, s.produce(ctx, ecBatch("ok1", "bad1", "ok2")))
+	assert.Equal(t, []string{"ok1", "ok2"}, ecGet(main).snapshot())
+	assert.Equal(t, []string{"bad1"}, ecGet(errOut).snapshot())
 }
 
 func TestErrorOutput_NativeMappingIsSplit(t *testing.T) {

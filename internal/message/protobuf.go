@@ -60,7 +60,7 @@ func toPart(proto *pb.Part) (*Part, error) {
 		}
 	}
 	if protoErr := proto.GetError(); protoErr != nil {
-		data.err = errors.New(protoErr.GetMessage())
+		data.ErrorSet(errors.New(protoErr.GetMessage()))
 	}
 
 	return &Part{

@@ -1,6 +1,16 @@
 package message
 
-import "maps"
+import (
+	"maps"
+	"sync/atomic"
+)
+
+// errorSeq 是进程内累计打过的错误标记次数（fork 新增，见 ErrorSeq）。
+var errorSeq atomic.Uint64
+
+// ErrorSeq 返回进程内累计打过的错误标记次数，只增不减。处理器包装层在
+// ProcessBatch 前后各读一次，变化了才说明这一批里有消息被打上错误标记。
+func ErrorSeq() uint64 { return errorSeq.Load() }
 
 // Contains underlying allocated data for messages.
 type messageData struct {
@@ -197,5 +207,8 @@ func (m *messageData) ErrorGet() error {
 }
 
 func (m *messageData) ErrorSet(err error) {
+	if err != nil {
+		errorSeq.Add(1)
+	}
 	m.err = err
 }
