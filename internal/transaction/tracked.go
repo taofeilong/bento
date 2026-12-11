@@ -50,23 +50,44 @@ func (t *Tracked) getResFromGroup(walkable *batch.Error) error {
 		remainingIndexes[i] = struct{}{}
 	}
 
-	var res error
+	// fork：记下每条消息的结果，不在第一个错误处停下。这个事务里只有一部分消息失败时，返回只标记
+	// 失败消息的 batch.Error（原版返回第一条的错误，上游只能当成整个事务失败）：fallback 据此只把
+	// 失败的消息转去下一个输出，输入端（auto_replay_nacks）只重放失败的消息。
+	var firstErr error
+	failed := map[int]error{}
 	walkable.WalkPartsBySource(t.group, t.msg, func(index int, p *message.Part, err error) bool {
 		if err != nil {
-			res = err
-			return false
+			if firstErr == nil {
+				firstErr = err
+			}
+			if _, seen := failed[index]; !seen {
+				failed[index] = err
+			}
 		}
 		delete(remainingIndexes, index)
-		return len(remainingIndexes) != 0
+		return true
 	})
-	if res != nil {
-		return res
+	if firstErr == nil {
+		if len(remainingIndexes) > 0 {
+			return errors.Unwrap(walkable)
+		}
+		return nil
 	}
 
-	if len(remainingIndexes) > 0 {
-		return errors.Unwrap(walkable)
+	// 没出现在 batch error 里的消息结果未知，按失败处理。
+	for i := range remainingIndexes {
+		if _, seen := failed[i]; !seen {
+			failed[i] = firstErr
+		}
 	}
-	return nil
+	if len(failed) >= t.msg.Len() {
+		return firstErr
+	}
+	res := batch.NewError(t.msg, firstErr)
+	for i, err := range failed {
+		res.Failed(i, err)
+	}
+	return res
 }
 
 func (t *Tracked) resFromError(err error) error {

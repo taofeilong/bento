@@ -75,7 +75,8 @@ func TestTaggingErrorsMultiplePart(t *testing.T) {
 	batchErr := batch.NewError(tran.Message(), errTest1)
 	batchErr.Failed(0, errTest2)
 
-	assert.Equal(t, errTest2, tran.resFromError(batchErr))
+	// fork：只有第 0 条失败，返回只标记第 0 条的 batch error。
+	assertPartial(t, tran, tran.resFromError(batchErr), errTest2, map[int]error{0: errTest2})
 
 	// Create new message, no common part, and create batch error
 	newMsg := message.QuickBatch([][]byte{[]byte("baz")})
@@ -107,7 +108,29 @@ func TestTaggingErrorsMultiplePart(t *testing.T) {
 
 	// Create batch error for tran part
 	batchErr.Failed(1, errTest3)
+	assertPartial(t, tran, tran.resFromError(batchErr), errTest3, map[int]error{0: errTest3})
+
+	// fork：这个事务的消息全部失败时仍返回原来的错误。
+	batchErr.Failed(2, errTest2)
 	assert.Equal(t, errTest3, tran.resFromError(batchErr))
+}
+
+// assertPartial 检查 resFromError 返回只标记部分消息失败的 batch error（fork）。
+func assertPartial(t *testing.T, tran *Tracked, res, headline error, want map[int]error) {
+	t.Helper()
+	var bErr *batch.Error
+	if !errors.As(res, &bErr) {
+		t.Fatalf("expected partial batch error, got %T %v", res, res)
+	}
+	assert.Equal(t, headline, bErr.Unwrap())
+	got := map[int]error{}
+	bErr.WalkPartsBySource(tran.group, tran.Message(), func(i int, _ *message.Part, err error) bool {
+		if err != nil {
+			got[i] = err
+		}
+		return true
+	})
+	assert.Equal(t, want, got)
 }
 
 func TestTaggingErrorsNestedOverlap(t *testing.T) {
@@ -137,15 +160,16 @@ func TestTaggingErrorsNestedOverlap(t *testing.T) {
 	batchErr := batch.NewError(tranTwo.Message(), errTest1)
 	batchErr.Failed(0, errTest2)
 
-	assert.Equal(t, errTest2, tranOne.resFromError(batchErr))
-	assert.Equal(t, errTest2, tranTwo.resFromError(batchErr))
+	// fork：tranTwo 的第 0 条就是 tranOne 的第 1 条。
+	assertPartial(t, tranOne, tranOne.resFromError(batchErr), errTest2, map[int]error{1: errTest2})
+	assertPartial(t, tranTwo, tranTwo.resFromError(batchErr), errTest2, map[int]error{0: errTest2})
 
 	// And if the batch error only touches the first message, only see error in
 	// first transaction
 	batchErr = batch.NewError(tranOne.Message(), errTest1)
 	batchErr.Failed(0, errTest2)
 
-	assert.Equal(t, errTest2, tranOne.resFromError(batchErr))
+	assertPartial(t, tranOne, tranOne.resFromError(batchErr), errTest2, map[int]error{0: errTest2})
 	assert.Equal(t, errTest1, tranTwo.resFromError(batchErr))
 }
 
