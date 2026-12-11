@@ -86,6 +86,11 @@ func (r *AsyncReader) loop() {
 		mFailedConn = r.mgr.Metrics().GetCounter("input_connection_failed")
 		mLostConn   = r.mgr.Metrics().GetCounter("input_connection_lost")
 		mLatency    = r.mgr.Metrics().GetTimer("input_latency_ns")
+		// fork：确认数。一批确认完成时按条数计：成功记 acked，失败（nack）记 nacked。
+		// input_received - acked - nacked 就是已读出、还没确认的在途条数。nack 后由
+		// auto_replay_nacks 重放的消息会再计一次 received，在途数仍然对得上。
+		mAcked  = r.mgr.Metrics().GetCounter("input_acked")
+		mNacked = r.mgr.Metrics().GetCounter("input_nacked")
 
 		traceName = "input_" + r.typeStr
 	)
@@ -226,6 +231,11 @@ func (r *AsyncReader) loop() {
 			}
 
 			mLatency.Timing(time.Since(startedAt).Nanoseconds())
+			if res == nil {
+				mAcked.Incr(int64(m.Len()))
+			} else {
+				mNacked.Incr(int64(m.Len()))
+			}
 			tracing.FinishSpans(m)
 
 			if err = aFn(closeNowCtx, res); err != nil {

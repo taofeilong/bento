@@ -62,6 +62,14 @@ func New(batcher *policy.Batcher, child output.Streamed, mgr bundle.NewManagemen
 //------------------------------------------------------------------------------
 
 func (m *Impl) loop() {
+	// fork：攒批中的条数。收到一批时记 received，刷出时把这次攒下的条数记 flushed，两者之差是
+	// 还在攒批缓冲里的条数（批处理策略里的处理器改变条数时仍按攒进来的条数算，不会漂移）。
+	var (
+		mBatchReceived = m.stats.GetCounter("output_batcher_received")
+		mBatchFlushed  = m.stats.GetCounter("output_batcher_flushed")
+		bufferedRows   int64
+	)
+
 	closeNowCtx, cnDone := m.shutSig.HardStopCtx(context.Background())
 	defer cnDone()
 
@@ -113,6 +121,8 @@ func (m *Impl) loop() {
 					return nil
 				})
 				pendingTrans = append(pendingTrans, trackedTran)
+				bufferedRows += int64(tran.Payload.Len())
+				mBatchReceived.Incr(int64(tran.Payload.Len()))
 			}
 		case <-nextTimedBatchChan:
 			flushBatch = true
@@ -126,6 +136,10 @@ func (m *Impl) loop() {
 		}
 
 		sendMsg := m.batcher.Flush(closeNowCtx)
+		if bufferedRows > 0 {
+			mBatchFlushed.Incr(bufferedRows)
+			bufferedRows = 0
+		}
 		if sendMsg == nil {
 			continue
 		}

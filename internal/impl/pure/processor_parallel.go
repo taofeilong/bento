@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/warpstreamlabs/bento/internal/component"
 	"github.com/warpstreamlabs/bento/internal/component/interop"
 	"github.com/warpstreamlabs/bento/internal/component/processor"
 	"github.com/warpstreamlabs/bento/internal/message"
@@ -78,11 +79,17 @@ func (p *parallelProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 	wg.Add(maximum)
 
 	for i := 0; i < maximum; i++ {
-		go func() {
+		go func(copyIndex int) {
 			defer wg.Done()
 
+			// fork：cap 大于 1 时把协程序号放进 ctx（见 component.WithCopyIndex），子处理器写日志时
+			// 可以显示成 "名字.N"。每批开一次协程只做一次 WithValue，不是每条消息一次。
+			procCtx := ctx.Context()
+			if p.cap > 1 {
+				procCtx = component.WithCopyIndex(procCtx, copyIndex)
+			}
 			for index := range reqChan {
-				resMsgs, err := processor.ExecuteAll(ctx.Context(), p.children, resultMsgs[index])
+				resMsgs, err := processor.ExecuteAll(procCtx, p.children, resultMsgs[index])
 				if err != nil {
 					return
 				}
@@ -95,7 +102,7 @@ func (p *parallelProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 				}
 				resultMsgs[index] = resultParts
 			}
-		}()
+		}(i)
 	}
 	for i := 0; i < msg.Len(); i++ {
 		reqChan <- i

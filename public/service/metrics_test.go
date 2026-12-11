@@ -210,11 +210,15 @@ logger:
 	delete(testMetrics.values, "timer:output_latency_ns:[label path]:[foooutput root.output]")
 
 	assert.Equal(t, map[string]int64{
+		// fork：确认数与写入中条数（见 input/async_reader.go、output/async_writer.go）。
+		"counter:input_acked:[label path]:[fooinput root.input]":                       2,
 		"counter:input_connection_up:[label path]:[fooinput root.input]":               1,
 		"counter:input_received:[label path]:[fooinput root.input]":                    2,
 		"counter:output_batch_sent:[label path]:[foooutput root.output]":               2,
 		"counter:output_connection_up:[label path]:[foooutput root.output]":            1,
 		"counter:output_sent:[label path]:[foooutput root.output]":                     2,
+		"counter:output_write_finished:[label path]:[foooutput root.output]":           2,
+		"counter:output_write_started:[label path]:[foooutput root.output]":            2,
 		"gauge:customthing:[label path topic]:[ root.pipeline.processors.0 testtopic]": 1234,
 	}, testMetrics.values)
 	testMetrics.lock.Unlock()

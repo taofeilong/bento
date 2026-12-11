@@ -3,6 +3,7 @@ package output
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -100,6 +101,12 @@ func (w *AsyncWriter) loop() {
 		mFailedConn = w.stats.GetCounter("output_connection_failed")
 		mLostConn   = w.stats.GetCounter("output_connection_lost")
 
+		// fork：写入中的条数。写入协程拿到一批时记 started，这一批的写入返回时（成功、失败、
+		// 关闭都算）记 finished，两者之差是正在写的条数。外面套了 retry 时每次重发都会各记一次，
+		// 差值仍然对得上。每批各一次原子加法。
+		mWriteStarted  = w.stats.GetCounter("output_write_started")
+		mWriteFinished = w.stats.GetCounter("output_write_finished")
+
 		traceName = "output_" + w.typeStr
 	)
 
@@ -171,7 +178,7 @@ func (w *AsyncWriter) loop() {
 	wg.Add(w.maxInflight)
 
 	connectMut := sync.Mutex{}
-	connectLoop := func(msg message.Batch) (latency int64, err error) {
+	connectLoop := func(writeCtx context.Context, msg message.Batch) (latency int64, err error) {
 		w.connection.Store(component.ConnectionFailing(w.mgr, component.ErrNotConnected))
 
 		connectMut.Lock()
@@ -180,7 +187,7 @@ func (w *AsyncWriter) loop() {
 		// If another goroutine got here first and we're able to send over the
 		// connection, then we gracefully accept defeat.
 		if w.connection.Load().Connected {
-			if latency, err = w.latencyMeasuringWrite(closeLeisureCtx, msg); err != component.ErrNotConnected {
+			if latency, err = w.latencyMeasuringWrite(writeCtx, msg); err != component.ErrNotConnected {
 				return
 			} else if err != nil {
 				mError.Incr(1)
@@ -209,7 +216,7 @@ func (w *AsyncWriter) loop() {
 				err = component.ErrTypeClosed
 				return
 			}
-			if latency, err = w.latencyMeasuringWrite(closeLeisureCtx, msg); err != component.ErrNotConnected {
+			if latency, err = w.latencyMeasuringWrite(writeCtx, msg); err != component.ErrNotConnected {
 				w.connection.Store(component.ConnectionActive(w.mgr))
 				mConn.Incr(1)
 				return
@@ -219,8 +226,17 @@ func (w *AsyncWriter) loop() {
 		}
 	}
 
-	writerLoop := func() {
+	writerLoop := func(copyIndex int) {
 		defer wg.Done()
+
+		// fork：max_in_flight 大于 1 时，把写入协程的序号放进写入 ctx、加到这个协程的日志字段里
+		// （见 component.WithCopyIndex），日志可以显示成 "名字.N"。写入协程是常驻的，编号稳定。
+		writeCtx := closeLeisureCtx
+		wlog := w.log
+		if w.maxInflight > 1 {
+			writeCtx = component.WithCopyIndex(closeLeisureCtx, copyIndex)
+			wlog = w.log.WithFields(map[string]string{"copy": strconv.Itoa(copyIndex)})
+		}
 
 		for {
 			var ts message.Transaction
@@ -234,17 +250,20 @@ func (w *AsyncWriter) loop() {
 				return
 			}
 
-			w.log.Trace("Attempting to write %v messages to '%v'.\n", ts.Payload.Len(), w.typeStr)
+			rows := int64(ts.Payload.Len())
+			mWriteStarted.Incr(rows)
+			wlog.Trace("Attempting to write %v messages to '%v'.\n", ts.Payload.Len(), w.typeStr)
 			_, spans := tracing.WithChildSpans(w.tracer, traceName, ts.Payload)
 
-			latency, err := w.latencyMeasuringWrite(closeLeisureCtx, ts.Payload)
+			latency, err := w.latencyMeasuringWrite(writeCtx, ts.Payload)
 
 			// If our writer says it is not connected.
 			if errors.Is(err, component.ErrNotConnected) {
-				latency, err = connectLoop(ts.Payload)
+				latency, err = connectLoop(writeCtx, ts.Payload)
 			} else if err != nil {
 				mError.Incr(1)
 			}
+			mWriteFinished.Incr(rows)
 
 			// Close immediately if our writer is closed.
 			if errors.Is(err, component.ErrTypeClosed) {
@@ -255,15 +274,15 @@ func (w *AsyncWriter) loop() {
 				if w.typeStr != "reject" {
 					// TODO: Maybe reintroduce a sleep here if we encounter a
 					// busy retry loop.
-					w.log.Error("Failed to send message to %v: %v\n", w.typeStr, err)
+					wlog.Error("Failed to send message to %v: %v\n", w.typeStr, err)
 				} else {
-					w.log.Debug("Rejecting message: %v\n", err)
+					wlog.Debug("Rejecting message: %v\n", err)
 				}
 			} else {
 				mBatchSent.Incr(1)
 				mSent.Incr(int64(batch.MessageCollapsedCount(ts.Payload)))
 				mLatency.Timing(latency)
-				w.log.Trace("Successfully wrote %v messages to '%v'.\n", ts.Payload.Len(), w.typeStr)
+				wlog.Trace("Successfully wrote %v messages to '%v'.\n", ts.Payload.Len(), w.typeStr)
 			}
 
 			for _, s := range spans {
@@ -275,7 +294,7 @@ func (w *AsyncWriter) loop() {
 	}
 
 	for i := 0; i < w.maxInflight; i++ {
-		go writerLoop()
+		go writerLoop(i)
 	}
 	wg.Wait()
 }

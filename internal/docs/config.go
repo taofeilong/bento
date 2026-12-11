@@ -9,18 +9,23 @@ import (
 	"github.com/Jeffail/gabs/v2"
 )
 
-const labelExpression = `^[a-z0-9_]+$`
+// fork：label 不再限制成小写 ASCII 标识符，允许任意语言的文字（wuc 直接用画布节点名做 label，
+// 日志、报错、指标里看到的就是画布上的名字）。原版的限制是为了让 label 在任何监控后端里都能
+// 当指标标签、在 YAML 里不加引号也能写；本 fork 的 YAML 由程序生成、指标由自己的导出插件
+// 处理，用不上这条约束。仍然禁止控制字符（换行会打乱日志和 YAML）和下划线开头（保留给内部用）。
+// 运行时不校验 label，它只是展示名和查表的键，唯一性检查不变。
+const labelExpression = `^[^\p{Cc}]+$`
 
 var (
 	labelRe = regexp.MustCompile(labelExpression)
 
 	// ErrBadLabel is returned when creating a component with a bad label.
-	ErrBadLabel = fmt.Errorf("should match the regular expression /%v/ and must not start with an underscore", labelExpression)
+	ErrBadLabel = fmt.Errorf("must not be blank, contain control characters or start with an underscore")
 )
 
 // ValidateLabel attempts to validate the contents of a component label.
 func ValidateLabel(label string) error {
-	if strings.HasPrefix(label, "_") {
+	if strings.HasPrefix(label, "_") || strings.TrimSpace(label) == "" {
 		return ErrBadLabel
 	}
 	if !labelRe.MatchString(label) {
