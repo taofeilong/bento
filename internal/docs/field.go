@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/warpstreamlabs/bento/internal/value"
 	"github.com/warpstreamlabs/bento/public/bloblang"
@@ -347,18 +348,18 @@ func (f FieldSpec) LinterBlobl(blobl string) FieldSpec {
 		return f
 	}
 
-	env := bloblang.NewEnvironment().OnlyPure()
-
-	m, err := env.Parse(blobl)
-	if err != nil {
-		f.customLintFn = func(ctx LintContext, line, col int, value any) (lints []Lint) {
-			return []Lint{NewLintError(line, LintCustom, fmt.Errorf("field lint mapping itself failed to parse: %w", err))}
-		}
-		return f
-	}
-
+	// fork：延迟到第一次 lint 时才解析。config.Spec() 等每次调用都会重新声明字段，
+	// service.NewStreamBuilder() 每次都调 config.Spec()；声明时立即解析会让每个 StreamBuilder
+	// 都重新解析所有 lint 规则，即使从不 lint（数据服务每个请求构建一个流程实例）。
+	var once sync.Once
+	var m *bloblang.Executor
+	var parseErr error
 	f.Linter = blobl
 	f.customLintFn = func(ctx LintContext, line, col int, value any) (lints []Lint) {
+		once.Do(func() { m, parseErr = bloblang.NewEnvironment().OnlyPure().Parse(blobl) })
+		if parseErr != nil {
+			return []Lint{NewLintError(line, LintCustom, fmt.Errorf("field lint mapping itself failed to parse: %w", parseErr))}
+		}
 		var res any
 		err := m.Overlay(value, &res)
 		if err != nil {
