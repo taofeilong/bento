@@ -74,6 +74,9 @@ type StreamBuilder struct {
 	env             *Environment
 	lintingDisabled bool
 	envVarLookupFn  func(string) (string, bool)
+	// envVarsDisabled 为 true 时，AddInputYAML / AddProcessorYAML 等不再做 ${FOO} 环境变量
+	// 插值，YAML 文本原样解析（${{FOO}} 也不再还原成 ${FOO}）。
+	envVarsDisabled bool
 
 	// lintWarns caches warnings from AddInputYaml, SetYaml etc. until .Build()
 	// is called and a logger becomes available.
@@ -147,6 +150,15 @@ func (s *StreamBuilder) DisableLinting() {
 // TODO V5: Add context here, Travis is onto us.
 func (s *StreamBuilder) SetEnvVarLookupFunc(fn func(string) (string, bool)) {
 	s.envVarLookupFn = fn
+}
+
+// DisableEnvVarInterpolation 关闭后续添加的 YAML 的环境变量插值：`${FOO}`、`${FOO:默认值}`
+// 和转义写法 `${{FOO}}` 都按字面量保留。用于 YAML 全部由程序根据用户配置生成、不应读取
+// 进程环境变量的场景。只影响调用之后添加的 YAML。
+//
+// wuc fork 新增。
+func (s *StreamBuilder) DisableEnvVarInterpolation() {
+	s.envVarsDisabled = true
 }
 
 // SetThreads configures the number of pipeline processor threads should be
@@ -1128,6 +1140,9 @@ func (s *StreamBuilder) buildConfig() builderConfig {
 //------------------------------------------------------------------------------
 
 func (s *StreamBuilder) getYAMLNode(b []byte) (*yaml.Node, error) {
+	if s.envVarsDisabled {
+		return docs.UnmarshalYAML(b)
+	}
 	var err error
 	if b, err = config.ReplaceEnvVariables(b, s.envVarLookupFn); err != nil {
 		// TODO: Allow users to specify whether they care about env variables
